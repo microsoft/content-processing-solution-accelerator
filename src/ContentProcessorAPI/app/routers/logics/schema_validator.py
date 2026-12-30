@@ -15,6 +15,7 @@ and acting on the returned errors.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Iterable
 
 from jsonschema import Draft202012Validator
@@ -25,6 +26,12 @@ from jsonschema.exceptions import SchemaError
 MAX_SCHEMA_BYTES: int = 1 * 1024 * 1024
 
 ALLOWED_CPS_KEYWORDS: frozenset[str] = frozenset()
+
+#: Characters allowed in ``$defs`` / ``definitions`` names, which the worker
+#: turns into class names: letters, digits, spaces, ``_``, ``-`` and ``.``.
+_DEFINITION_NAME_RE = re.compile(r"[\w .\-]+")
+
+_REF_PREFIXES: tuple[str, ...] = ("#/$defs/", "#/definitions/")
 
 
 class SchemaValidationError(ValueError):
@@ -50,8 +57,9 @@ def validate_json_schema(raw_bytes: bytes) -> dict[str, Any]:
 
     Raises:
         SchemaValidationError: If the bytes are too large, are not valid
-            JSON, do not conform to JSON Schema Draft 2020-12, or use
-            disallowed custom extension keywords.
+            JSON, do not conform to JSON Schema Draft 2020-12, use
+            disallowed custom extension keywords, use unsafe definition or
+            property names, or contain an unsupported or unresolved ``$ref``.
     """
     errors: list[str] = []
 
@@ -103,13 +111,39 @@ def validate_json_schema(raw_bytes: bytes) -> dict[str, Any]:
                 f"Allowed: {sorted(ALLOWED_CPS_KEYWORDS)}."
             )
 
+    for section in ("$defs", "definitions"):
+        entries = document.get(section)
+        if isinstance(entries, dict):
+            for name in entries:
+                if not _DEFINITION_NAME_RE.fullmatch(name):
+                    errors.append(
+                        f"Unsupported name '{name}' in '{section}'. Use only "
+                        "letters, digits, spaces, '_', '-' and '.'."
+                    )
+
+    for path, name in _walk_property_names(document):
+        if name.startswith("_"):
+            errors.append(
+                f"Property name '{name}' at {path or '<root>'} must not start with '_'."
+            )
+
     # Reject unsupported $ref values. The runtime loader only supports local
-    # references of the form ``#/$defs/...`` or ``#/definitions/...``.
+    # references of the form ``#/$defs/...`` or ``#/definitions/...`` that
+    # name an existing root definition.
+    definitions = document.get("$defs") or document.get("definitions")
+    if not isinstance(definitions, dict):
+        definitions = {}
     for path, ref in _walk_refs(document):
-        if not (ref.startswith("#/$defs/") or ref.startswith("#/definitions/")):
+        prefix = next((p for p in _REF_PREFIXES if ref.startswith(p)), None)
+        if prefix is None:
             errors.append(
                 f"Unsupported $ref '{ref}' at {path or '<root>'}. "
                 "Only '#/$defs/...' and '#/definitions/...' references are supported."
+            )
+        elif ref[len(prefix):] not in definitions:
+            errors.append(
+                f"Unresolved $ref '{ref}' at {path or '<root>'}: "
+                "no such definition."
             )
 
     if errors:
@@ -158,6 +192,23 @@ def _walk_extension_keywords(
     elif isinstance(node, list):
         for idx, item in enumerate(node):
             yield from _walk_extension_keywords(item, f"{path}[{idx}]")
+
+
+def _walk_property_names(
+    node: Any, path: str = ""
+) -> Iterable[tuple[str, str]]:
+    """Yield every ``(path, name)`` declared in a ``properties`` object."""
+    if isinstance(node, dict):
+        properties = node.get("properties")
+        if isinstance(properties, dict):
+            for name in properties:
+                yield path, name
+        for key, value in node.items():
+            child_path = f"{path}.{key}" if path else str(key)
+            yield from _walk_property_names(value, child_path)
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            yield from _walk_property_names(item, f"{path}[{idx}]")
 
 
 def _walk_refs(
