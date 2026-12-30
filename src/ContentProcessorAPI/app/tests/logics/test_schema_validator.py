@@ -122,6 +122,45 @@ def test_validate_rejects_oversized_payload():
     assert "too large" in str(exc.value)
 
 
+@pytest.mark.parametrize("section", ["$defs", "definitions"])
+def test_validate_rejects_code_like_definition_name(section):
+    name = "print(1)or(dict)"
+    schema = _minimal_object_schema(**{section: {name: {"type": "object"}}})
+    schema["properties"]["name"] = {"$ref": f"#/{section}/{name}"}
+    with pytest.raises(SchemaValidationError) as exc:
+        validate_json_schema(_bytes(schema))
+    assert "Unsupported name" in str(exc.value)
+
+
+def test_validate_rejects_ref_without_definition():
+    # "Minimal" is a class name the worker generates.
+    schema = _minimal_object_schema()
+    schema["properties"]["name"] = {"$ref": "#/$defs/Minimal"}
+    with pytest.raises(SchemaValidationError) as exc:
+        validate_json_schema(_bytes(schema))
+    assert "Unresolved $ref" in str(exc.value)
+
+
+def test_validate_rejects_underscore_property_name():
+    schema = _minimal_object_schema()
+    schema["properties"]["name"] = {
+        "type": "object",
+        "properties": {"__base__": {"type": "string"}},
+    }
+    with pytest.raises(SchemaValidationError) as exc:
+        validate_json_schema(_bytes(schema))
+    assert "__base__" in str(exc.value)
+
+
+def test_validate_accepts_recursive_definition():
+    node = {"$ref": "#/$defs/Line Item.v-2"}
+    schema = _minimal_object_schema(**{
+        "$defs": {"Line Item.v-2": {"type": "object", "properties": {"next": node}}}
+    })
+    schema["properties"]["name"] = node
+    assert validate_json_schema(_bytes(schema)) == schema
+
+
 # ---------------------------------------------------------------------------
 # derive_class_name
 # ---------------------------------------------------------------------------
