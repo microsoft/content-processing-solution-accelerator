@@ -10,6 +10,7 @@ These tests intentionally avoid touching Azure and only exercise
 
 from __future__ import annotations
 
+import builtins
 import json
 from pathlib import Path
 
@@ -172,6 +173,91 @@ def test_rejects_external_ref():
     }
     with pytest.raises(JsonSchemaLoadError):
         build_model_from_schema(schema, "X")
+
+
+# ---------------------------------------------------------------------------
+# Code injection: Pydantic evaluates ForwardRef text as Python, so schema
+# strings are kept as plain data.
+# ---------------------------------------------------------------------------
+
+#: Harmless code that records the fact that it ran. It is byte-encoded so the
+#: payload survives the capitalisation applied to property-derived class names.
+_MARKER_CODE = "__import__('builtins')._schema_pwned = True"
+_PAYLOAD = f"exec(bytes({list(_MARKER_CODE.encode())}))or(dict)"
+
+
+@pytest.fixture
+def assert_not_evaluated():
+    if hasattr(builtins, "_schema_pwned"):
+        del builtins._schema_pwned
+    yield
+    assert not hasattr(builtins, "_schema_pwned"), "schema text was executed"
+
+
+def _object(**properties) -> dict:
+    return {"type": "object", "properties": properties}
+
+
+@pytest.mark.parametrize("section", ["$defs", "definitions"])
+def test_recursive_definition_name_is_not_evaluated(section, assert_not_evaluated):
+    ref = {"$ref": f"#/{section}/{_PAYLOAD}"}
+    schema = {**_object(r=ref), section: {_PAYLOAD: _object(a=ref)}}
+
+    model = build_model_from_schema(schema, "Invoice")
+
+    assert model.model_validate({"r": {"a": {}}}).r.a.a is None
+
+
+@pytest.mark.parametrize(
+    "model_name, schema",
+    [
+        # $ref targeting a class name derived from a property name.
+        (
+            "Invoice",
+            _object(**{
+                f"x if {_PAYLOAD} else dict": _object(
+                    a={"$ref": f"#/$defs/Invoice_X if {_PAYLOAD} else dict"}
+                )
+            }),
+        ),
+        # $ref targeting the root class name (ClassName from Cosmos).
+        (_PAYLOAD, _object(a={"$ref": f"#/$defs/{_PAYLOAD}"})),
+    ],
+    ids=["property-name", "model-name"],
+)
+def test_class_names_cannot_be_referenced(model_name, schema, assert_not_evaluated):
+    with pytest.raises(JsonSchemaLoadError):
+        build_model_from_schema(schema, model_name)
+
+
+def test_supports_mutually_recursive_defs():
+    schema = {
+        **_object(root={"$ref": "#/$defs/_Ref0"}),
+        "$defs": {
+            # A definition sharing its name with a generated symbol.
+            "_Ref0": _object(
+                children={"type": "array", "items": {"$ref": "#/$defs/Leaf"}}
+            ),
+            "Leaf": _object(
+                parent={"anyOf": [{"$ref": "#/$defs/_Ref0"}, {"type": "null"}]},
+                label={"type": "string"},
+            ),
+        },
+    }
+    model = build_model_from_schema(schema, "Ref0")
+
+    instance = model.model_validate(
+        {"root": {"children": [{"parent": {"children": [{"label": "x"}]}}]}}
+    )
+
+    assert instance.root.children[0].parent.children[0].label == "x"
+    assert model.model_json_schema()["type"] == "object"
+
+
+@pytest.mark.parametrize("name", ["__base__", "__module__", "_private"])
+def test_rejects_reserved_property_names(name):
+    with pytest.raises(JsonSchemaLoadError):
+        build_model_from_schema(_object(**{name: {"type": "string"}}), "X")
 
 
 # ---------------------------------------------------------------------------

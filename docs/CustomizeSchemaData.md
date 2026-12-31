@@ -135,7 +135,9 @@ Each schema `.json` file must be a JSON Schema (Draft 2020-12) with
 | **Root type**            | Must be `"type": "object"` with a `"properties"` block                                                                                                                       |
 | **Field descriptions**   | Every property must have a `"description"` — this is the prompt text the LLM uses for extraction. Include examples for better accuracy (e.g., `"Date of loss, e.g. 01/15/2026"`) |
 | **Optional vs Required** | Use `["string", "null"]` for fields that may not be present in every document; list required keys in the root `"required"` array if any                                       |
-| **Sub-objects**          | Define reusable nested types under `"$defs"` and reference them via `"$ref": "#/$defs/<Name>"`                                                                                |
+| **Sub-objects**          | Define reusable nested types under `"$defs"` and reference them via `"$ref": "#/$defs/<Name>"`. Every `$ref` must name an existing definition                                |
+| **Definition names**     | Use only letters, digits, spaces, `_`, `-` and `.`                                                                                                                           |
+| **Property names**       | Must not start with `_`                                                                                                                                                      |
 | **Class name**           | Use a top-level `"title"` field; this becomes `ClassName` in the Schema Vault. If absent, the request body's `ClassName` (or filename) is used                                |
 | **Top-level description**| Include a `"description"` — it's used as context during mapping                                                                                                              |
 

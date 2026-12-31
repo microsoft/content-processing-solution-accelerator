@@ -3,22 +3,23 @@
 
 """Materialise a Pydantic model from a JSON Schema descriptor.
 
-A JSON schema descriptor is treated strictly as data:
+A JSON schema descriptor is processed as data:
 
 1. Bytes are downloaded from blob storage.
 2. ``json.loads`` parses them into a ``dict``.
 3. A recursive walk converts the schema into Pydantic ``BaseModel``
    subclasses via :func:`pydantic.create_model`.
 
-There is **no** ``exec``, ``compile``, ``importlib`` or any other
-mechanism that would execute attacker-supplied code. The worst a
-malicious schema can do is fail validation at load time.
+Security invariant: Pydantic evaluates the text of a ``ForwardRef`` as
+Python source, so that text is always a loader-generated ``_Ref<n>``
+symbol. Type annotations are built from loader-controlled types.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any, ForwardRef, List, Literal, Tuple, Type, Union
 
 from azure.storage.blob import BlobServiceClient
@@ -82,7 +83,7 @@ def build_model_from_schema(
         raise JsonSchemaLoadError("'$defs' must be a JSON object if present.")
 
     builder = _ModelBuilder(defs)
-    model = builder.build_object(document, model_name, is_root=True)
+    model = builder.build_object(document, model_name)
     builder.resolve_forward_refs()
     return model
 
@@ -111,7 +112,8 @@ class _ModelBuilder:
 
     The builder maintains a memo of already-generated models keyed by
     ``$defs`` name so that repeated ``$ref`` references reuse the same
-    class and so that self/mutually-recursive schemas terminate.
+    class and so that self/mutually-recursive schemas terminate. Class
+    names are tracked separately; ``$ref`` resolves ``$defs`` names only.
     """
 
     _PRIMITIVE_TYPES: dict[str, type] = {
@@ -124,8 +126,10 @@ class _ModelBuilder:
 
     def __init__(self, defs: dict[str, Any]):
         self._defs = defs
-        self._models: dict[str, Type[BaseModel]] = {}
-        self._in_progress: set[str] = set()
+        self._models: dict[str, Type[BaseModel]] = {}  # keyed by $defs name
+        self._in_progress: set[str] = set()  # $defs names being built
+        self._placeholders: dict[str, str] = {}  # $defs name -> ForwardRef symbol
+        self._class_names: set[str] = set()
         self._all_models: list[Type[BaseModel]] = []
 
     # -- public driver ----------------------------------------------------
@@ -135,25 +139,32 @@ class _ModelBuilder:
         node: dict[str, Any],
         model_name: str,
         *,
-        is_root: bool = False,
+        def_name: str | None = None,
     ) -> Type[BaseModel]:
-        """Build a Pydantic model from an object-typed schema node."""
-        if not is_root:
-            # Avoid colliding with a reserved $defs name when the caller
-            # supplies an inline object schema.
-            model_name = self._dedupe_name(model_name)
+        """Build a Pydantic model from an object-typed schema node.
+
+        ``def_name`` is the ``$defs`` key when *node* is a definition.
+        """
+        class_name = self._reserve_class_name(model_name)
 
         # Reserve the slot so $ref to the same definition resolves to us
         # even before we finish constructing it.
-        self._in_progress.add(model_name)
+        if def_name is not None:
+            self._in_progress.add(def_name)
         try:
             properties = node.get("properties") or {}
             required = set(node.get("required") or [])
             fields: dict[str, tuple[Any, Any]] = {}
 
             for prop_name, prop_schema in properties.items():
+                # The '_' prefix is reserved for create_model arguments and
+                # class attributes such as ``__base__`` and ``__module__``.
+                if prop_name.startswith("_"):
+                    raise JsonSchemaLoadError(
+                        f"Property name '{prop_name}' must not start with '_'."
+                    )
                 python_type, default = self._field_for(
-                    prop_schema, prop_name, parent_name=model_name
+                    prop_schema, prop_name, parent_name=class_name
                 )
                 if prop_name in required and default is None:
                     field_default: Any = ...
@@ -171,7 +182,7 @@ class _ModelBuilder:
                 )
 
             model = create_model(  # type: ignore[call-overload]
-                model_name,
+                class_name,
                 __config__=ConfigDict(extra="ignore"),
                 **fields,
             )
@@ -179,15 +190,20 @@ class _ModelBuilder:
             if isinstance(description, str):
                 model.__doc__ = description
         finally:
-            self._in_progress.discard(model_name)
+            if def_name is not None:
+                self._in_progress.discard(def_name)
 
-        self._models[model_name] = model
+        if def_name is not None:
+            self._models[def_name] = model
         self._all_models.append(model)
         return model
 
     def resolve_forward_refs(self) -> None:
         """Resolve any ``ForwardRef`` placeholders left during construction."""
-        ns = dict(self._models)
+        ns = {
+            placeholder: self._models[def_name]
+            for def_name, placeholder in self._placeholders.items()
+        }
         for model in self._all_models:
             try:
                 model.model_rebuild(_types_namespace=ns)
@@ -300,8 +316,12 @@ class _ModelBuilder:
             return self._models[name]
 
         if name in self._in_progress:
-            # Cycle: emit a forward reference; resolved later.
-            return ForwardRef(name)
+            # Cycle: emit a forward reference; resolved later. Pydantic
+            # evaluates this text, so use a generated symbol.
+            placeholder = self._placeholders.setdefault(
+                name, f"_Ref{len(self._placeholders)}"
+            )
+            return ForwardRef(placeholder)
 
         if name not in self._defs:
             raise JsonSchemaLoadError(
@@ -316,7 +336,7 @@ class _ModelBuilder:
 
         sub_type = sub_schema.get("type")
         if sub_type == "object" or "properties" in sub_schema:
-            return self.build_object(sub_schema, name)
+            return self.build_object(sub_schema, name, def_name=name)
 
         # Non-object $defs entry (rare): translate as a field type.
         translated, _ = self._field_for(sub_schema, name, parent_name=name)
@@ -328,14 +348,21 @@ class _ModelBuilder:
 
     # -- name helpers ----------------------------------------------------
 
-    def _dedupe_name(self, candidate: str) -> str:
-        """Ensure a freshly generated model name does not collide."""
-        if candidate not in self._models and candidate not in self._in_progress:
-            return candidate
-        i = 2
-        while f"{candidate}_{i}" in self._models or f"{candidate}_{i}" in self._in_progress:
+    def _reserve_class_name(self, candidate: str) -> str:
+        """Return an unused class name based on *candidate*.
+
+        The name is limited to word characters, spaces, ``.`` and ``-``.
+        The ``_Ref`` prefix is reserved for forward-reference symbols.
+        """
+        base = re.sub(r"[^\w .\-]", "_", candidate)
+        if base.startswith("_Ref"):
+            base = f"Model{base}"
+        class_name, i = base, 2
+        while class_name in self._class_names:
+            class_name = f"{base}_{i}"
             i += 1
-        return f"{candidate}_{i}"
+        self._class_names.add(class_name)
+        return class_name
 
     @staticmethod
     def _inline_object_name(parent_name: str, prop_name: str) -> str:
