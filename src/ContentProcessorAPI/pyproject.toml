@@ -5,42 +5,42 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "azure-appconfiguration==1.10.0",
-    "azure-identity==1.27.0",
+    "azure-appconfiguration==1.10.1",
+    "azure-identity==1.27.1",
     "azure-storage-blob==12.31.1",
-    "azure-storage-queue==12.18.1",
+    "azure-storage-queue==12.18.2",
     "certifi==2026.11.20",
     "fastapi[standard]==0.141.1",
     "poppler-utils==0.1.0",
     "pydantic==2.14.4",
-    "pydantic-settings==2.16.3",
-    "pygments==2.21.0",
-    "pymongo==4.20.2",
-    "python-dotenv==1.2.4",
-    "python-multipart==0.0.34",
-    "starlette==1.10.0",
-    "uvicorn[standard]==0.54.0",
+    "pydantic-settings==2.16.4",
+    "pygments==2.21.1",
+    "pymongo==4.20.3",
+    "python-dotenv==1.2.5",
+    "python-multipart==0.0.37",
+    "starlette==1.11.2",
+    "uvicorn[standard]==0.58.0",
     "h11==0.16.0",
     "urllib3>=2.7,<2.9",
     "opentelemetry-api==1.40.0",
     "sas-cosmosdb==0.1.5",
     "azure-monitor-events-extension>=0.1.0",
     "azure-monitor-opentelemetry==1.8.8",
-    "cryptography==50.0.2",
+    "cryptography==51.0.1",
     "pyjwt==2.15.1",
     "jsonschema==4.26.0",
 ]
 
 [dependency-groups]
 dev = [
-    "black==26.10.1",
+    "black==26.12.0",
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
     "pytest-cov==7.1.0",
     "pytest-mock==3.17.0",
-    "coverage==7.17.5",
+    "coverage==7.18.1",
     "pre-commit==4.7.0",
-    "ruff==0.17.6",
+    "ruff==0.17.8",
 ]
 
 [tool.ruff.format]
